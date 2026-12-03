@@ -691,7 +691,69 @@ def sort_atoms(atoms, numbwritten):
 
     return out
 
-def make_payload_dollar(data_offset, atoms, numbwritten=0, countersize=4, no_dollars=False):
+def badbytes_set(badbytes):
+    """Normalize a ``badbytes`` argument into a set of integer byte values.
+
+    ``badbytes`` may be given as a ``bytes``/``bytearray`` object, a set or
+    frozenset of integer byte values, or a single integer byte.
+    """
+    if badbytes is None:
+        return frozenset()
+    if isinstance(badbytes, int):
+        return frozenset((badbytes,))
+    return frozenset(badbytes)
+
+
+def select_filler_byte(badbytes, prefer=0x63):
+    """Select a byte safe to use as literal padding / placeholder fill.
+
+    The returned byte is guaranteed not to be part of ``badbytes``.  NUL
+    (``0x00``, which terminates a C format string) and ``%`` (``0x25``, which
+    starts a format conversion) are always avoided for bytes embedded in the
+    format text.  The historical filler byte ``c`` (``0x63``) is preferred so
+    that payloads whose badbytes do not conflict with it keep their exact
+    previous encoding.
+
+    Raises:
+        RuntimeError: if every byte is forbidden by ``badbytes``.
+    """
+    bad = badbytes_set(badbytes)
+    if prefer not in bad and prefer not in (0x00, 0x25):
+        return prefer
+    for byte in range(256):
+        if byte not in bad and byte not in (0x00, 0x25):
+            return byte
+    raise RuntimeError("fmtstr: badbytes forbids every byte usable as padding")
+
+
+# Numeric printf conversions that can be used instead of ``%c`` for width
+# padding when the ``c`` conversion character itself is forbidden.  Each entry
+# gives the maximum number of characters the formatted value of an ``int``
+# argument can occupy on the supported architectures.  A field width at least
+# this large makes ``%<width><conv>`` emit exactly ``width`` bytes for *any*
+# argument value, so the format-string counter stays predictable even when the
+# argument consumed by the padding specifier is not under our control.
+SAFE_PAD_CONVERSIONS = (
+    ("x", 8),   # unsigned hexadecimal: at most 8 digits for a 32-bit int
+    ("o", 11),  # unsigned octal: at most 11 digits for a 32-bit int
+    ("u", 10),  # unsigned decimal: at most 10 digits for a 32-bit int
+    ("d", 11),  # signed decimal: at most 11 characters ("-2147483648")
+)
+
+
+def select_padding_conversion(bad):
+    """Pick a badbyte-safe numeric padding conversion.
+
+    Returns a tuple ``(conversion_char, max_repr_length)``.
+    """
+    for conv, maxlen in SAFE_PAD_CONVERSIONS:
+        if ord(conv) not in bad:
+            return conv, maxlen
+    raise RuntimeError("fmtstr: badbytes leaves no usable padding conversion "
+                        "(the c, x, o, u and d conversion characters are all forbidden)")
+
+
+def make_payload_dollar(data_offset, atoms, numbwritten=0, countersize=4, no_dollars=False, badbytes=frozenset()):
     r'''
     Makes a format-string payload using glibc's dollar syntax to access the arguments.
 
@@ -704,23 +766,58 @@ def make_payload_dollar(data_offset, atoms, numbwritten=0, countersize=4, no_dol
         atoms(list): list of atoms to execute
         numbwritten(int): number of byte already written by the printf function
         countersize(int): size in bytes of the format string counter (usually 4)
-        no_dollars(bool) : flag to generete the payload with or w/o $ notation 
+        no_dollars(bool) : flag to generete the payload with or w/o $ notation
+        badbytes: bytes that are not allowed to appear anywhere in the generated payload
 
     Examples:
 
         >>> pwnlib.fmtstr.make_payload_dollar(1, [pwnlib.fmtstr.AtomWrite(0x0, 0x1, 0xff)])
         (b'%255c%1$hhn', b'\x00\x00\x00\x00')
     '''
+    bad = badbytes_set(badbytes)
     data = b""
     fmt = ""
 
     counter = numbwritten
 
+    # The classic generator hardcodes the byte ``c`` (0x63) in three roles:
+    # literal padding runs (``"c" * padding``), the ``%<n>c`` padding
+    # conversion and the dummy placeholder words used by the no-dollar syntax
+    # (``b'c' * context.bytes``), as well as in the ``%c`` argument-skip prefix.
+    # When ``c`` itself is a bad byte, switch to a badbyte-safe encoding that
+    # preserves the exact counter arithmetic and the argument layout.
+    safe_padding = 0x63 in bad
+    if safe_padding:
+        pad_conv, pad_repr_max = select_padding_conversion(bad)
+        fill = select_filler_byte(bad)
+        fill_char = chr(fill)
+
+        # The no-dollar skip prefix must consume one argument per skipped slot
+        # while advancing the counter by a predictable amount.  ``%9x`` emits
+        # exactly 9 bytes for any 32-bit argument (its hex representation is
+        # at most 8 digits) and is only 3 format bytes long, which is shorter
+        # than a pointer-sized slot on both 32- and 64-bit architectures and
+        # therefore keeps the offset convergence in :func:`fmtstr_payload` stable.
+        if ord('x') not in bad:
+            skip_spec = "%9x"
+            skip_output = 9
+        else:
+            skip_width = pad_repr_max + 1
+            skip_spec = "%" + str(skip_width) + pad_conv
+            skip_output = skip_width
+    else:
+        fill = 0x63
+        fill_char = "c"
+        pad_conv = None
+        pad_repr_max = 0
+        skip_spec = "%c"
+        skip_output = 1
+
     if no_dollars:
         # since we can't dynamically offset, we have to increment manually the parameter index, use %c, so the number of bytes written is predictable
-        fmt += "%c" * (data_offset - 1)
-        # every %c write a byte, so we need to keep track of that to have the right pad
-        counter += data_offset - 1
+        fmt += skip_spec * (data_offset - 1)
+        # every skip spec emits ``skip_output`` bytes, so track that to compute the right padding
+        counter += (data_offset - 1) * skip_output
 
     for idx, atom in enumerate(atoms):
         # set format string counter to correct value
@@ -730,6 +827,32 @@ def make_payload_dollar(data_offset, atoms, numbwritten=0, countersize=4, no_dol
             log.warn("number of written bytes in format string close to 1 << 31. this will likely not work on glibc")
         if padding >= (1 << (countersize*8-1)):
             log.warn("padding is negative, this will not work on glibc")
+
+        if safe_padding:
+            # Badbyte-safe padding.  Small amounts are emitted as literal safe
+            # bytes (each contributes exactly one output byte and consumes no
+            # argument).  For larger amounts use a width conversion whose
+            # field width dominates the argument's maximum representation
+            # length, so the specifier outputs exactly ``padding`` bytes no
+            # matter which argument it consumes.
+            if padding < pad_repr_max:
+                fmt += fill_char * padding
+            else:
+                fmt += "%" + str(padding) + pad_conv
+
+                if no_dollars:
+                    # the width specifier consumes one sequential argument;
+                    # provide a safe placeholder word that keeps the argument
+                    # stream aligned with the pointer area
+                    data += bytes([fill]) * context.bytes
+
+            if no_dollars:
+                fmt += "%" + SPECIFIER[atom.size]
+            else:
+                fmt += "%" + str(data_offset + idx) + "$" + SPECIFIER[atom.size]
+
+            data += pack(atom.start)
+            continue
 
         # perform write
         # if the padding is less than 3, it is more convenient to write it : [ len("cc") < len("%2c") ] , this could help save some bytes, if it is 3 it will take the same amout of bytes
@@ -782,7 +905,9 @@ def make_payload_dollar(data_offset, atoms, numbwritten=0, countersize=4, no_dol
 
         data += pack(atom.start)
 
-    return fmt.encode(), data
+    # latin-1 maps every chosen filler character (including bytes >= 0x80)
+    # to its exact byte value; all format syntax is ASCII anyway.
+    return fmt.encode('latin-1'), data
 
 def make_atoms(writes, sz, szmax, numbwritten, overflows, strategy, badbytes):
     """
@@ -830,7 +955,7 @@ def fmtstr_split(offset, writes, numbwritten=0, write_size='byte', write_size_ma
     szmax = WRITE_SIZE[write_size_max]
     atoms = make_atoms(writes, sz, szmax, numbwritten, overflows, strategy, badbytes)
 
-    return make_payload_dollar(offset, atoms, numbwritten, no_dollars=no_dollars)
+    return make_payload_dollar(offset, atoms, numbwritten, no_dollars=no_dollars, badbytes=badbytes)
 
 def fmtstr_payload(offset, writes, numbwritten=0, write_size='byte', write_size_max='long', overflows=16, strategy="small", badbytes=frozenset(), offset_bytes=0, no_dollars=False):
     r"""fmtstr_payload(offset, writes, numbwritten=0, write_size='byte') -> str
@@ -897,10 +1022,22 @@ def fmtstr_payload(offset, writes, numbwritten=0, write_size='byte', write_size_
     all_atoms = make_atoms(writes, sz, szmax, numbwritten, overflows, strategy, badbytes)
 
     fmt = b""
+    bad = badbytes_set(badbytes)
     for _ in range(1000000):
         data_offset = (offset_bytes + len(fmt)) // context.bytes
-        fmt, data = make_payload_dollar(offset + data_offset, all_atoms, numbwritten=numbwritten, no_dollars=no_dollars)
-        fmt = fmt + cyclic((-len(fmt)-offset_bytes) % context.bytes)
+        fmt, data = make_payload_dollar(offset + data_offset, all_atoms, numbwritten=numbwritten, no_dollars=no_dollars, badbytes=badbytes)
+
+        # Align the pointer area to a machine-word boundary so that the
+        # argument indices match the stack slots.  The alignment pad is literal
+        # format text; when the default cyclic pattern would contain a bad
+        # byte, fill with a badbyte-safe byte of the same length instead.
+        padlen = (-len(fmt) - offset_bytes) % context.bytes
+        cyclic_pad = cyclic(padlen) if padlen else b""
+        if padlen and any(byte in bad for byte in cyclic_pad):
+            pad = bytes([select_filler_byte(bad)]) * padlen
+        else:
+            pad = cyclic_pad
+        fmt = fmt + pad
 
         if len(fmt) + offset_bytes == data_offset * context.bytes:
             break
@@ -947,7 +1084,14 @@ class FmtStr:
 
     def leak_stack(self, offset, prefix=b""):
         if self.no_dollars:
-            payload = b'%c' * (offset - 1) + b'START%pEND'
+            # Each skip spec must consume one argument; when the classic ``%c``
+            # conversion character is forbidden, use a width hex conversion
+            # that emits a fixed amount of output per consumed argument.
+            if 0x63 in badbytes_set(self.badbytes):
+                skip = b"%9x"
+            else:
+                skip = b"%c"
+            payload = skip * (offset - 1) + b'START%pEND'
         else:
             payload = b"START%%%d$pEND" % offset
 
@@ -962,12 +1106,32 @@ class FmtStr:
         return leak
 
     def find_offset(self):
-        marker = cyclic(context.bytes + 3)
+        marker_len = context.bytes + 3
+        bad = badbytes_set(self.badbytes)
+        if bad:
+            # Use a *small* cyclic alphabet made only of allowed bytes (the
+            # default lowercase pattern with forbidden letters removed, extended
+            # with other safe printable bytes if necessary).  A small alphabet
+            # keeps cyclic_find()'s "leaked window not part of the pattern"
+            # rejection fast while still providing plenty of unique windows for
+            # the short marker.  NUL and '%' are excluded because they are
+            # special in the format string.
+            marker_alphabet = bytes(c for c in string.ascii_lowercase.encode()
+                                    if c not in bad and c not in (0x00, 0x25))
+            if len(marker_alphabet) < 2:
+                extra = bytes(c for c in (string.digits + string.ascii_uppercase).encode()
+                              if c not in bad and c not in (0x00, 0x25))
+                marker_alphabet += extra
+            marker = cyclic(marker_len, alphabet=marker_alphabet)
+            find_alphabet = marker_alphabet
+        else:
+            marker = cyclic(marker_len)
+            find_alphabet = None
         for off in range(1,1000):
             leak = self.leak_stack(off, marker)
             leak = pack(leak)
 
-            pad = cyclic_find(leak[:4])
+            pad = cyclic_find(leak[:4], alphabet=find_alphabet)
             if 0 <= pad < context.bytes:
                 return off, pad
         else:
@@ -1021,7 +1185,19 @@ class FmtStr:
             None
 
         """
-        fmtstr = randoms(self.padlen).encode()
+        # The random pad prefix is literal format text as well, so it must
+        # avoid the forbidden bytes (and NUL / '%' which would terminate or
+        # start a conversion in the format string).
+        if self.padlen:
+            bad = badbytes_set(self.badbytes)
+            if bad:
+                alphabet = "".join(chr(byte) for byte in range(256)
+                                   if byte not in bad and byte not in (0x00, 0x25))
+                fmtstr = randoms(self.padlen, alphabet=alphabet).encode('latin-1')
+            else:
+                fmtstr = randoms(self.padlen).encode()
+        else:
+            fmtstr = b""
         fmtstr += fmtstr_payload(self.offset, self.writes, numbwritten=self.padlen + self.numbwritten, badbytes=self.badbytes, no_dollars=self.no_dollars, write_size='byte')
         self.execute_fmt(fmtstr)
         self.writes = {}
