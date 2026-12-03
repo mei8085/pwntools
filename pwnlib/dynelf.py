@@ -194,7 +194,7 @@ class DynELF:
             self._elfclass = self.elf.elfclass
             self.elf.address = self.libbase
             self._dynamic = self.elf.get_section_by_name('.dynamic').header.sh_addr
-            self._dynamic = self._make_absolute_ptr(self._dynamic) 
+            self._dynamic = self._resolve_dyn_offset(self._dynamic)
 
     @classmethod
     def for_one_lib_only(cls, leak, ptr):
@@ -345,7 +345,9 @@ class DynELF:
         dynamic = leak.field(phead, Phdr.p_vaddr)
         self.status("PT_DYNAMIC @ %#x" % dynamic)
 
-        dynamic = self._make_absolute_ptr(dynamic)
+        # For DYN images, p_vaddr is a load-base-relative offset rather
+        # than an absolute pointer.
+        dynamic = self._resolve_dyn_offset(dynamic)
 
         return dynamic
 
@@ -364,7 +366,9 @@ class DynELF:
 
         ptr = self.elf.dynamic_value_by_tag(name)
         if ptr:
-            ptr = self._make_absolute_ptr(ptr)
+            # Values read out of the on-disk ELF are always load-base-
+            # relative offsets for DYN images.
+            ptr = self._resolve_dyn_offset(ptr)
             self.success("Found %s at %#x" % (name, ptr))
             return ptr
         return None
@@ -449,8 +453,8 @@ class DynELF:
             w.failure("Could not find DT_PLTGOT or DT_DEBUG")
             return None
 
-        linkmap = self._make_absolute_ptr(linkmap)
-
+        # The linkmap pointer is written by the run-time linker and is
+        # always an absolute pointer, never a DYN offset.
         w.success('%#x' % linkmap)
         return linkmap
 
@@ -683,9 +687,8 @@ class DynELF:
         symtab  = symtab or self._find_dt(constants.DT_SYMTAB)
         jmprel  = jmprel or self._find_dt(constants.DT_JMPREL) # .rela.plt
 
-        strtab = self._make_absolute_ptr(strtab)
-        symtab = self._make_absolute_ptr(symtab)
-        jmprel = self._make_absolute_ptr(jmprel)
+        # The tables come from _find_dt(), which already turns them into
+        # absolute pointers, so they must not be adjusted a second time.
 
         w = self.waitfor("Looking for %s in .rel.plt" % symb)
         # We look for the symbol by iterating through each Elf64_Rel entry.
@@ -715,7 +718,8 @@ class DynELF:
 
             rel_addr += sizeof(Rel)
 
-        symbol_address = self._make_absolute_ptr(rel_entry.r_offset)
+        # r_offset is a load-base-relative virtual address for DYN images.
+        symbol_address = self._resolve_dyn_offset(rel_entry.r_offset)
 
         return symbol_address
 
@@ -746,9 +750,8 @@ class DynELF:
         if not all([strtab, symtab, hshtab]):
             self.failure("Could not find all tables")
 
-        strtab = self._make_absolute_ptr(strtab)
-        symtab = self._make_absolute_ptr(symtab)
-        hshtab = self._make_absolute_ptr(hshtab)
+        # The tables come from _find_dt(), which already turns them into
+        # absolute pointers, so they must not be adjusted a second time.
 
         #
         # Perform the hash lookup
@@ -950,13 +953,43 @@ class DynELF:
                 self.status("Build ID not found at offset %#x" % offset)
                 pass
 
+    def _resolve_dyn_offset(self, offset):
+        """Resolve a value which is known to be a load-base-relative offset
+        in a DYN image (e.g. PT_DYNAMIC ``p_vaddr``, the ``.dynamic`` section
+        address, an on-disk ``d_ptr``/``d_val``, or ``r_offset``/``st_value``)
+        into its absolute runtime address.
+
+        Unlike :meth:`_make_absolute_ptr`, the provenance of the value is
+        known, so there is no guessing: for DYN images the base is always
+        added, even when the offset happens to be larger than ``libbase``
+        (which happens for small load bases, where the numeric heuristic of
+        :meth:`_make_absolute_ptr` would misclassify the offset as a pointer).
+
+        For EXEC images the value is already an absolute address and is
+        returned unchanged.
+        """
+        if self.elftype != 'DYN':
+            return offset
+
+        return offset + self.libbase
+
     def _make_absolute_ptr(self, ptr_or_offset):
-        """For shared libraries (or PIE executables), many ELF fields may
-        contain offsets rather than actual pointers. If the ELF type is 'DYN',
-        the argument may be an offset. It will not necessarily be an offset,
-        because the run-time linker may have fixed it up to be a real pointer
-        already. In this case an educated guess is made, and the ELF base
-        address is added to the value if it is determined to be an offset.
+        """Best-effort conversion for values read out of the in-memory
+        DYNAMIC array, whose provenance cannot be determined for sure.
+
+        The run-time linker may have already fixed such a value up to be a
+        real pointer (glibc does this for address-valued DT_* entries), or it
+        may still be a load-base-relative offset (e.g. on loaders which leave
+        the DYNAMIC array untouched). Since only the numeric value is
+        available, an educated guess is made, and the ELF base address is
+        added to the value if it is determined to be an offset.
+
+        This intentionally keeps the historical heuristic so that dynamic
+        section traversal and the failure fallbacks behave exactly as before:
+        values whose provenance is known (on-disk ELF data, program headers,
+        ``r_offset``/``st_value``) go through :meth:`_resolve_dyn_offset`
+        instead, which is exact for DYN images; values known to be runtime
+        pointers (e.g. the linkmap pointer) are not adjusted at all.
         """
         if_ptr = ptr_or_offset
         if_offset = ptr_or_offset + self.libbase
