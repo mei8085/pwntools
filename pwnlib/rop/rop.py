@@ -286,12 +286,84 @@ Pwntools will also filter out some bad instructions while setting the registers
     >>> rop = ROP(binary)
     >>> rop.call(0xdeadbeef, [1, 2, 3])
     >>> print(rop.dump())
-    0x0000:       0x1000000b 0xdeadbeef(1, 2, 3), pop rdi; ret
-    0x0008:              0x1 [arg0] rdi = 1
-    0x0010:       0x10000002 pop rdx; pop rsi; ret
-    0x0018:              0x3 [arg2] rdx = 3
-    0x0020:              0x2 [arg1] rsi = 2
-    0x0028:       0xdeadbeef
+    0x0000:       0x10000004 0xdeadbeef(1, 2, 3), <align> ret
+    0x0008:       0x1000000b pop rdi; ret
+    0x0010:              0x1 [arg0] rdi = 1
+    0x0018:       0x10000002 pop rdx; pop rsi; ret
+    0x0020:              0x3 [arg2] rdx = 3
+    0x0028:              0x2 [arg1] rsi = 2
+    0x0030:       0xdeadbeef
+
+ROP + stack alignment (amd64)
+-----------------------------
+
+The amd64 ABI requires the stack to be 16-byte aligned at the point of the
+``call`` instruction, i.e. ``$rsp % 16 == 8`` on entry to the callee.
+Modern libc functions (e.g. ``system``) rely on this and crash on aligned
+SSE instructions (e.g. ``movaps``) when the stack is misaligned.
+
+When building a chain for amd64, a bare ``ret`` gadget is therefore inserted
+in front of a call whenever it is needed to align the stack.
+The arguments are still passed in their registers, and the callee returns
+to the next gadget on the stack as usual.
+
+    >>> context.clear(arch='amd64')
+    >>> assembly = 'ret; pop rdi; ret'
+    >>> binary = ELF.from_assembly(assembly)
+    >>> binary.symbols = {'system': 0xdeadbeef}
+    >>> rop = ROP(binary, base=0x7fffffffe008)
+    >>> rop.call('system', [1])
+    >>> rop.call('system', [2])
+    >>> print(rop.dump())
+    0x7fffffffe008:       0x10000000 system(1), <align> ret
+    0x7fffffffe010:       0x10000001 pop rdi; ret
+    0x7fffffffe018:              0x1 [arg0] rdi = 1
+    0x7fffffffe020:       0xdeadbeef system
+    0x7fffffffe028:       0x10000000 system(2), <align> ret
+    0x7fffffffe030:       0x10000001 pop rdi; ret
+    0x7fffffffe038:              0x2 [arg0] rdi = 2
+    0x7fffffffe040:       0xdeadbeef system
+
+Let's try it out for real, with a function which verifies the alignment of
+the stack pointer and its arguments, and a chain which continues afterwards.
+
+    >>> context.clear(arch='amd64')
+    >>> assembly  = 'read:' + shellcraft.read(constants.STDIN_FILENO, 'rsp', 1024)
+    >>> assembly += 'ret\n'
+    >>> assembly += 'pop rdi; pop rsi; ret\n'
+    >>> assembly += 'check_align:\n'
+    >>> assembly += '    mov rax, rsp\n'
+    >>> assembly += '    and eax, 0xf\n'
+    >>> assembly += '    cmp eax, 8\n'          # $rsp % 16 == 8 on entry
+    >>> assembly += '    jne fail\n'
+    >>> assembly += '    cmp rdi, 1\n'          # arg0
+    >>> assembly += '    jne fail\n'
+    >>> assembly += '    cmp rsi, 2\n'          # arg1
+    >>> assembly += '    jne fail\n'
+    >>> assembly += '    ret\n'
+    >>> assembly += 'fail: ud2\n'
+    >>> assembly += 'success: ' + shellcraft.exit(42)
+    >>> binary = ELF.from_assembly(assembly)
+    >>> rop = ROP(binary)
+    >>> rop.call('check_align', [1, 2])
+    >>> rop.call('check_align', [1, 2])
+    >>> rop.call('success')
+    >>> print(rop.dump())
+    0x0000:       0x1000000d check_align(1, 2), <align> ret
+    0x0008:       0x1000000e pop rdi; pop rsi; ret
+    0x0010:              0x1 [arg0] rdi = 1
+    0x0018:              0x2 [arg1] rsi = 2
+    0x0020:       0x10000011 check_align
+    0x0028:       0x1000000e check_align(1, 2), pop rdi; pop rsi; ret
+    0x0030:              0x1 [arg0] rdi = 1
+    0x0038:              0x2 [arg1] rsi = 2
+    0x0040:       0x10000011 check_align
+    0x0048:       0x1000000d success(), <align> ret
+    0x0050:       0x1000002b success
+    >>> p = process(binary.path)
+    >>> p.send(rop.chain())
+    >>> p.poll(block=True)
+    42
 
 ROP + Sigreturn
 -----------------------
@@ -988,8 +1060,34 @@ class ROP:
                 stack.describe(self.describe(slot))
 
                 registers    = slot.register_arguments
+                setup        = self.setRegisters(registers)
 
-                for value, name in self.setRegisters(registers):
+                # The amd64 ABI requires that the stack is 16-byte aligned
+                # immediately before the call instruction which transfers
+                # control to the callee, i.e. $rsp % 16 == 8 on entry to the
+                # callee.  Modern libc functions (e.g. system()) rely on this
+                # and crash on aligned SSE instructions (e.g. 'movaps')
+                # otherwise.
+                #
+                # If necessary, insert a bare 'ret' gadget in front of the
+                # call, so that the slot which holds the target address ends
+                # up on a 16-byte boundary.  The arguments are still popped
+                # into registers by the gadgets which follow, and the callee
+                # returns to the next gadget on the stack as usual.
+                if context.arch == 'amd64' \
+                and slot.abi.returns \
+                and not isinstance(slot.abi, abi.SyscallABI):
+                    setup_move = sum(g.move for v, g in setup if isinstance(g, Gadget))
+                    if (stack.next + setup_move) % (2 * context.bytes):
+                        align_gadget = next((g for g in self.search_iter(move=context.bytes)
+                                             if g.insns == ['ret']), None)
+                        if align_gadget is None:
+                            log.warn_once('Could not find a "ret" gadget to align the stack for call to %r', slot.name)
+                        else:
+                            stack.describe('<align> %s' % self.describe(align_gadget))
+                            stack.append(align_gadget.address)
+
+                for value, name in setup:
                     if name in registers:
                         index = slot.abi.register_arguments.index(name)
                         description = self.describe(value) or repr(value)
@@ -1689,7 +1787,8 @@ class ROP:
             0x0060:              0x7
             0x0068:              0x8
             0x0070:              0x9
-            0x0078:       0xdeadbeef 0xdeadbeef()
+            0x0078:         0x4003de 0xdeadbeef(), <align> ret
+            0x0080:       0xdeadbeef
             >>> open('core','w').close(); os.unlink('core')  # remove any old core file for the tests
             >>> p = process()
             >>> p.send(fit({64+context.bytes: r}))
