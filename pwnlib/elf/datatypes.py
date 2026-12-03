@@ -174,6 +174,7 @@ class constants:
     STT_FILE                = 4
     STT_COMMON              = 5
     STT_TLS                 = 6
+    STT_GNU_IFUNC           = 10
 
     #
     # Notes used in ET_CORE. Architectures export some of the arch register sets

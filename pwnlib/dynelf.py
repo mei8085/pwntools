@@ -825,8 +825,8 @@ class DynELF:
             sym     = symtab + (idx * sizeof(Sym))
             symtype = leak.field(sym, Sym.st_info) & 0xf
 
-            # We only care about functions
-            if symtype == constants.STT_FUNC:
+            # We only care about functions, objects and ifuncs
+            if symtype in (constants.STT_FUNC, constants.STT_OBJECT, constants.STT_GNU_IFUNC):
 
                 # Leak the name of the function from the symbol table
                 name = leak.s(strtab + leak.field(sym, Sym.st_name))
@@ -840,7 +840,7 @@ class DynELF:
                 self.status("%r (hash collision)" % name)
 
             # The name did not match what we were looking for, or we assume
-            # it did not since it was not a function.
+            # it did not since it was not a function or object.
             # Follow the chain for this particular hash.
             idx = leak.d(chain, idx)
         else:
@@ -911,16 +911,20 @@ class DynELF:
             hsh2 = leak.d(chain, i)
             if hsh == (hsh2 & ~1):
                 # Check for collision on hash values
-                sym  = symtab + sizeof(Sym) * (ndx + i)
-                name = leak.s(strtab + leak.field(sym, Sym.st_name))
+                sym     = symtab + sizeof(Sym) * (ndx + i)
+                symtype = leak.field(sym, Sym.st_info) & 0xf
 
-                if name == symb:
-                    # No collision, get offset and calculate address
-                    offset = leak.field(sym, Sym.st_value)
-                    addr   = offset + libbase
-                    return addr
+                # We only care about functions, objects and ifuncs
+                if symtype in (constants.STT_FUNC, constants.STT_OBJECT, constants.STT_GNU_IFUNC):
+                    name = leak.s(strtab + leak.field(sym, Sym.st_name))
 
-                self.status("%r (hash collision)" % name)
+                    if name == symb:
+                        # No collision, get offset and calculate address
+                        offset = leak.field(sym, Sym.st_value)
+                        addr   = offset + libbase
+                        return addr
+
+                    self.status("%r (hash collision)" % name)
 
             # Collision or no match, continue to the next item
             i += 1
